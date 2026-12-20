@@ -20,7 +20,7 @@ base URL is `https://heckerisbelu.github.io/kindle-dashboard/<DASH_PATH>`.
 | `DASH_PATH` | long random folder name for the hidden address |
 
 Both are optional: without `CALENDAR_ICS_URL` the calendar section is hidden and
-the forecast shows 7 days; without `DASH_PATH` the site is published at the root.
+the forecast shows 7 days. Calendar events are only ever published under `DASH_PATH`; the root always gets a weather-only copy.
 
 ## Change the city
 
@@ -36,7 +36,7 @@ Actions tab → **Update dashboard** → **Run workflow**.
 ```
 pip install -r requirements.txt
 python render.py --sample              # offline sample data
-python render.py --sample --calendar   # with sample calendar events
+DASH_PATH=preview python render.py --sample --calendar   # calendar version in public/preview/
 ```
 
 Fonts: Inter (SIL Open Font License, see `fonts/OFL.txt`).

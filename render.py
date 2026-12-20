@@ -485,38 +485,40 @@ def main():
         except Exception as e:      # never let a calendar hiccup blank the whole dashboard
             print("calendar error:", type(e).__name__, file=sys.stderr)
             events = []
-    img = render(data, now, events)
-
     sub = os.environ.get("DASH_PATH", "").strip().strip("/")
-    out = OUT / sub if sub else OUT
-    (out / "api").mkdir(parents=True, exist_ok=True)
+    base = os.environ.get("PAGES_URL", "").rstrip("/")
     stamp = now.strftime("%Y%m%d-%H%M")
+    OUT.mkdir(exist_ok=True)
+    (OUT / ".nojekyll").write_text("")
+    (OUT / "robots.txt").write_text("User-agent: *\nDisallow: /\n")
+
+    if sub:
+        # Private copy (with calendar) under the hidden folder ...
+        publish(render(data, now, events), OUT / sub, f"{base}/{sub}", stamp)
+        # ... and a weather-only copy at the public root, never with calendar events.
+        publish(render(data, now, None), OUT, base, stamp)
+        print("published root (weather only) and hidden folder (path not printed)")
+    else:
+        # No hidden folder configured: never put calendar events at the public address.
+        publish(render(data, now, None), OUT, base, stamp)
+        if events:
+            print("calendar skipped: set DASH_PATH to publish it privately", file=sys.stderr)
+        print("published root")
+
+
+def publish(img, out, base, stamp):
+    (out / "api").mkdir(parents=True, exist_ok=True)
     name = f"screen-{stamp}"
     img.save(out / f"{name}.png")
     img.save(out / "latest.png")
-
-    base = os.environ.get("PAGES_URL", "").rstrip("/")
-    if sub:
-        base = f"{base}/{sub}"
-    payload = {
-        "image_url": f"{base}/{name}.png",
-        "filename": name,
-        "refresh_rate": CFG.get("refresh_seconds", 1800),
-    }
+    payload = {"image_url": f"{base}/{name}.png", "filename": name,
+               "refresh_rate": CFG.get("refresh_seconds", 1800)}
     (out / "api" / "display").write_text(json.dumps(payload))
-    (OUT / ".nojekyll").write_text("")
     (out / "index.html").write_text(
         "<!doctype html><meta charset=utf-8><meta name=robots content=noindex><title>Kindle dashboard</title>"
         "<body style='margin:0;background:#888;display:grid;place-items:center;min-height:100vh'>"
         f"<img src='{name}.png' width=758 height=1024 style='box-shadow:0 4px 20px #0006'></body>"
     )
-    if sub:
-        # keep the site root empty so the real address can't be found from it
-        (OUT / "index.html").write_text("<!doctype html><meta name=robots content=noindex><title>Not here</title>")
-        (OUT / "robots.txt").write_text("User-agent: *\nDisallow: /\n")
-        print("published under hidden folder (path not printed)")
-    else:
-        print(json.dumps(payload))
 
 
 if __name__ == "__main__":
