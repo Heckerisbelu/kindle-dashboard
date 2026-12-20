@@ -3,5 +3,7 @@
   "latitude": 25.2048,
   "longitude": 55.2708,
   "timezone": "Asia/Dubai",
-  "refresh_seconds": 1800
+  "refresh_seconds": 1800,
+  "layout": "landscape",
+  "rotate": 90
 }

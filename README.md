@@ -22,6 +22,13 @@ base URL is `https://heckerisbelu.github.io/kindle-dashboard/<DASH_PATH>`.
 Both are optional: without `CALENDAR_ICS_URL` the calendar section is hidden and
 the forecast shows 7 days. Calendar events are only ever published under `DASH_PATH`; the root always gets a weather-only copy.
 
+## Layout
+
+`config.json` → `"layout": "landscape"` (1024×758, turn the Kindle on its side) or
+`"portrait"`. In landscape the picture is pre-rotated by `"rotate"` degrees so it
+fills the portrait screen: `90` = turn the Kindle clockwise (power button on the
+left), `270` = anticlockwise (power button on the right).
+
 ## Change the city
 
 Edit `config.json` (city name, latitude, longitude, timezone) and commit. The

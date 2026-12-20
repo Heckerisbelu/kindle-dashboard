@@ -293,7 +293,7 @@ def fit(d, s, f, maxw):
     return s.rstrip() + "…"
 
 # ---------------------------------------------------------------- drawing
-def render(data, now, events=None):
+def render_portrait(data, now, events=None):
     """events: None = no calendar configured; [] = calendar configured but nothing coming up."""
     img = Image.new("L", (W * S, H * S), WHITE)
     d = ImageDraw.Draw(img)
@@ -469,6 +469,177 @@ def render(data, now, events=None):
 
     small = img.resize((W, H), Image.LANCZOS)
     return small.point(lambda v: int(round(v / 17)) * 17)
+
+
+def render_landscape(data, now, events=None):
+    """1024x758 landscape layout. events: None = no calendar; [] = calendar with nothing coming up."""
+    LW, LH = 1024, 758
+    img = Image.new("L", (LW * S, LH * S), WHITE)
+    d = ImageDraw.Draw(img)
+    cur, hourly, daily = data["current"], data["hourly"], data["daily"]
+    cal = events is not None
+    tz = now.tzinfo
+
+    # Header
+    text(d, (M - 10, 16), now.strftime("%A %-d %B"), font("Inter-SemiBold", 26))
+    text(d, (LW / 2, 20), CFG["city"], font("Inter-Medium", 22), DARK, "ma")
+    text(d, (LW - M + 10, 20), f"Updated {now.strftime('%H:%M')}", font("Inter-Medium", 20), MID, "ra")
+    d.line(P(M - 10, 56, LW - M + 10, 56), fill=BLACK, width=2 * S)
+    X0, X1 = M - 10, LW - M + 10          # content edges
+    mid_x = 512
+
+    # Current conditions (left)
+    label, kind = describe(cur["weather_code"])
+    icon(d, kind, X0 + 72, 132, 128, not cur.get("is_day", 1))
+    tx = X0 + 150
+    text(d, (tx - 4, 160), deg(cur["temperature_2m"]), font("InterDisplay-SemiBold", 100), BLACK, "ls")
+    text(d, (tx, 172), label, font("Inter-SemiBold", 26))
+    hi, lo = daily["temperature_2m_max"][0], daily["temperature_2m_min"][0]
+    text(d, (tx, 208), f"Feels like {deg(cur['apparent_temperature'])}  ·  H {deg(hi)}  L {deg(lo)}",
+         font("Inter-Regular", 20), DARK)
+
+    # Stats box under current conditions
+    y0, y1 = 248, 310
+    sx1 = mid_x - 14
+    d.rounded_rectangle(P(X0, y0, sx1, y1), radius=12 * S, outline=BLACK, width=2 * S)
+    stats = [("HUMIDITY", f"{round(cur['relative_humidity_2m'])}%", ""),
+             ("WIND", f"{round(cur['wind_speed_10m'])} km/h", compass(cur["wind_direction_10m"])),
+             ("UV", f"{round(daily['uv_index_max'][0])}", uv_label(daily["uv_index_max"][0])),
+             ("SUNRISE · SET", f"{daily['sunrise'][0][-5:]} {daily['sunset'][0][-5:]}", "")]
+    widths = [90, 134, 104, 0]
+    widths[3] = (sx1 - X0) - sum(widths[:3])
+    x = X0
+    for i, (lab, val, sub) in enumerate(stats):
+        if i:
+            d.line(P(x, y0 + 10, x, y1 - 10), fill=LIGHT, width=2 * S)
+        text(d, (x + 12, y0 + 9), lab, font("Inter-SemiBold", 13), MID)
+        vf = font("Inter-SemiBold", 21)
+        text(d, (x + 12, y0 + 28), val, vf)
+        if sub:
+            text(d, (x + 12 + text_w(d, val, vf) + 5, y0 + 34), sub, font("Inter-Medium", 14), DARK)
+        x += widths[i]
+
+    # Right column: calendar, or a 24 h temperature chart when no calendar is set up
+    rx0, rx1 = mid_x + 14, X1
+    d.line(P(mid_x, 70, mid_x, 306), fill=PALE, width=2 * S)
+    if cal:
+        top = 66
+        text(d, (rx0, top), "Calendar", font("Inter-SemiBold", 22))
+        max_rows = 6
+        more = max(0, len(events) - max_rows)
+        note = "today & tomorrow" + (f"  ·  +{more} more" if more else "")
+        text(d, (rx1, top + 4), note, font("Inter-Regular", 15), MID, "ra")
+        d.line(P(rx0, top + 34, rx1, top + 34), fill=BLACK, width=2 * S)
+        row_h = 34
+        shown = events[:max_rows]
+        if not shown:
+            text(d, (rx0, top + 34 + row_h * 0.9), "Nothing on today or tomorrow", font("Inter-Regular", 20), MID, "lm")
+        tf, nf, wf, lf = (font("Inter-SemiBold", 19), font("Inter-Medium", 20),
+                          font("Inter-SemiBold", 13), font("Inter-Regular", 16))
+        for k, ev in enumerate(shown):
+            cy = top + 34 + row_h * k + row_h / 2 + 2
+            is_tomorrow = ev["start"].date() > now.date()
+            when = "All day" if ev["all_day"] else ev["start"].strftime("%H:%M")
+            if not ev["all_day"] and ev["start"] <= now < ev["end"]:
+                when = "Now"
+            tag = "TMRW" if is_tomorrow else "TODAY"
+            tw = text_w(d, tag, wf) + 10
+            if is_tomorrow:
+                d.rounded_rectangle(P(rx0, cy - 9, rx0 + tw, cy + 9), radius=4 * S, outline=DARK, width=1 * S)
+                text(d, (rx0 + tw / 2, cy), tag, wf, DARK, "mm")
+            else:
+                d.rounded_rectangle(P(rx0, cy - 9, rx0 + tw, cy + 9), radius=4 * S, fill=BLACK)
+                text(d, (rx0 + tw / 2, cy), tag, wf, WHITE, "mm")
+            text(d, (rx0 + 62, cy), when, tf, BLACK, "lm")
+            x0 = rx0 + 140
+            loc = ev["location"]
+            maxw = rx1 - x0
+            title = fit(d, ev["title"], nf, maxw - (0 if not loc else min(text_w(d, loc, lf) + 14, 140)))
+            text(d, (x0, cy), title, nf, BLACK, "lm")
+            if loc:
+                lx = x0 + text_w(d, title, nf) + 10
+                text(d, (lx, cy + 1), fit(d, loc, lf, rx1 - lx), lf, MID, "lm")
+            if k < len(shown) - 1:
+                d.line(P(rx0, cy + row_h / 2 - 2, rx1, cy + row_h / 2 - 2), fill=PALE, width=1 * S)
+    else:
+        top = 66
+        text(d, (rx0, top), "Next 24 hours", font("Inter-SemiBold", 22))
+        times = [datetime.fromisoformat(t).replace(tzinfo=tz) for t in hourly["time"]]
+        i0 = max(i for i, t in enumerate(times) if t <= now) if times[0] <= now else 0
+        n = 25
+        temps = hourly["temperature_2m"][i0:i0 + n]
+        hrs = times[i0:i0 + n]
+        gx0, gx1, gy0, gy1 = rx0 + 14, rx1 - 14, top + 74, top + 190
+        tmin, tmax = min(temps), max(temps)
+        span = max(tmax - tmin, 4); m_ = (tmax + tmin) / 2
+        tmin, tmax = m_ - span / 2, m_ + span / 2
+        gx = lambda i: gx0 + (gx1 - gx0) * i / (n - 1)
+        gy = lambda t: gy1 - (gy1 - gy0) * (t - tmin) / (tmax - tmin)
+        pts = [P(gx(i), gy(t)) for i, t in enumerate(temps)]
+        d.polygon(pts + [P(gx(n - 1), gy1 + 14), P(gx(0), gy1 + 14)], fill=PALE)
+        d.line(pts, fill=BLACK, width=4 * S, joint="curve")
+        for i in range(0, n, 6):
+            x_, y_ = gx(i), gy(temps[i])
+            d.ellipse(P(x_ - 5, y_ - 5, x_ + 5, y_ + 5), fill=BLACK)
+            d.ellipse(P(x_ - 2.5, y_ - 2.5, x_ + 2.5, y_ + 2.5), fill=WHITE)
+            text(d, (x_, y_ - 12), deg(temps[i]), font("Inter-SemiBold", 18), BLACK, "ms")
+            text(d, (x_, gy1 + 36), "Now" if i == 0 else hrs[i].strftime("%H:%M"), font("Inter-Medium", 16), DARK, "ms")
+
+    # Hourly strip (every 3 h)
+    top, bot = 326, 470
+    d.rounded_rectangle(P(X0, top, X1, bot), radius=12 * S, outline=BLACK, width=2 * S)
+    times = [datetime.fromisoformat(t).replace(tzinfo=tz) for t in hourly["time"]]
+    i0 = max(i for i, t in enumerate(times) if t <= now) if times[0] <= now else 0
+    cells = 8
+    cw = (X1 - X0) / cells
+    isday = hourly.get("is_day") or [1] * len(times)
+    for c in range(cells):
+        i = i0 + c * 3
+        cx = X0 + cw * c + cw / 2
+        if c:
+            d.line(P(X0 + cw * c, top + 12, X0 + cw * c, bot - 12), fill=PALE, width=1 * S)
+        t_lab = "Now" if c == 0 else times[i].strftime("%H:%M")
+        text(d, (cx, top + 26), t_lab, font("Inter-SemiBold" if c == 0 else "Inter-Medium", 18),
+             BLACK if c == 0 else DARK, "ms")
+        _, k_ = describe(hourly["weather_code"][i])
+        icon(d, k_, cx, top + 60, 44, not isday[i])
+        text(d, (cx, top + 112), deg(hourly["temperature_2m"][i]), font("Inter-SemiBold", 25), BLACK, "ms")
+        pop = hourly["precipitation_probability"][i] or 0
+        text(d, (cx, top + 134), f"{round(pop)}%", font("Inter-Regular", 15), MID if pop < 30 else BLACK, "ms")
+
+    # 7-day forecast as columns
+    top = 484
+    text(d, (X0, top), "7-day forecast", font("Inter-SemiBold", 22))
+    text(d, (X1, top + 4), "high / low · chance of rain", font("Inter-Regular", 15), MID, "ra")
+    d.line(P(X0, top + 34, X1, top + 34), fill=BLACK, width=2 * S)
+    cw = (X1 - X0) / 7
+    for k in range(7):
+        cx = X0 + cw * k + cw / 2
+        if k:
+            d.line(P(X0 + cw * k, top + 46, X0 + cw * k, 736), fill=PALE, width=1 * S)
+        day = datetime.fromisoformat(daily["time"][k])
+        text(d, (cx, top + 64), "Today" if k == 0 else day.strftime("%a"),
+             font("Inter-Bold" if k == 0 else "Inter-SemiBold", 22), BLACK, "ms")
+        text(d, (cx, top + 84), day.strftime("%-d %b"), font("Inter-Regular", 14), MID, "ms")
+        lab, k_ = describe(daily["weather_code"][k])
+        icon(d, k_, cx, top + 126, 56)
+        text(d, (cx, top + 186), deg(daily["temperature_2m_max"][k]), font("Inter-SemiBold", 28), BLACK, "ms")
+        text(d, (cx, top + 214), deg(daily["temperature_2m_min"][k]), font("Inter-Regular", 22), MID, "ms")
+        pop = daily["precipitation_probability_max"][k] or 0
+        text(d, (cx, top + 240), f"{round(pop)}%" if pop >= 10 else "–", font("Inter-Regular", 15),
+             MID if pop < 30 else BLACK, "ms")
+
+    text(d, (LW / 2, LH - 6), "Weather data: Open-Meteo.com", font("Inter-Regular", 12), LIGHT, "ms")
+    small = img.resize((LW, LH), Image.LANCZOS).point(lambda v: int(round(v / 17)) * 17)
+    rot = int(CFG.get("rotate", 90)) % 360
+    # Rotate so the 1024x758 picture fills the Kindle's portrait 758x1024 screen.
+    return small.rotate(rot, expand=True) if rot else small
+
+
+def render(data, now, events=None):
+    if CFG.get("layout", "portrait") == "landscape":
+        return render_landscape(data, now, events)
+    return render_portrait(data, now, events)
 
 
 def main():
