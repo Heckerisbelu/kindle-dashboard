@@ -8,8 +8,19 @@ with GitHub Pages. The Kindle shows it using the
 [TRMNL KOReader plugin](https://github.com/usetrmnl/trmnl-koreader), pointed at
 this site instead of TRMNL's servers, so it costs nothing.
 
-- Preview: https://heckerisbelu.github.io/kindle-dashboard/
-- Plugin endpoint: https://heckerisbelu.github.io/kindle-dashboard/api/display
+The site is published under a hidden folder name (the `DASH_PATH` secret), so the
+dashboard and calendar aren't at a guessable address. The Kindle's TRMNL plugin
+base URL is `https://heckerisbelu.github.io/kindle-dashboard/<DASH_PATH>`.
+
+## Secrets (Settings → Secrets and variables → Actions)
+
+| Secret | What it is |
+| --- | --- |
+| `CALENDAR_ICS_URL` | Google Calendar → Settings → your calendar → *Secret address in iCal format* |
+| `DASH_PATH` | long random folder name for the hidden address |
+
+Both are optional: without `CALENDAR_ICS_URL` the calendar section is hidden and
+the forecast shows 7 days; without `DASH_PATH` the site is published at the root.
 
 ## Change the city
 
@@ -24,7 +35,8 @@ Actions tab → **Update dashboard** → **Run workflow**.
 
 ```
 pip install -r requirements.txt
-python render.py --sample   # offline sample data
+python render.py --sample              # offline sample data
+python render.py --sample --calendar   # with sample calendar events
 ```
 
 Fonts: Inter (SIL Open Font License, see `fonts/OFL.txt`).

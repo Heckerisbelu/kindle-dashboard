@@ -4,7 +4,12 @@ Usage:
   python render.py                # fetch live data from Open-Meteo
   python render.py --sample       # use built-in sample data (offline preview)
 
-Writes into ./public:
+Environment variables (both optional, set as GitHub Actions secrets):
+  CALENDAR_ICS_URL   Google Calendar "secret address in iCal format"; adds a calendar section
+  DASH_PATH          long random folder name; the site is published only under /<DASH_PATH>/
+                     so the dashboard (and calendar) isn't at a guessable address
+
+Writes into ./public/<DASH_PATH>/:
   screen-<stamp>.png   the dashboard image (new name each run so the Kindle re-downloads)
   latest.png           same image, fixed name, for previewing in a browser
   api/display          JSON the TRMNL KOReader plugin reads (image_url, filename, refresh_rate)
@@ -221,11 +226,87 @@ def sample():
     }
 
 
+
+def fetch_calendar(now, url=None):
+    """Return upcoming events (today and tomorrow) from a Google Calendar iCal URL."""
+    url = url or os.environ.get("CALENDAR_ICS_URL", "").strip()
+    if not url:
+        return None
+    import icalendar
+    import recurring_ical_events
+    req = urllib.request.Request(url, headers={"User-Agent": "kindle-dashboard"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        cal = icalendar.Calendar.from_ical(r.read())
+    return events_between(cal, now)
+
+
+def events_between(cal, now):
+    import recurring_ical_events
+    tz = now.tzinfo
+    start_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start_today + timedelta(days=2)
+    out = []
+    for ev in recurring_ical_events.of(cal).between(start_today, end):
+        if str(ev.get("STATUS", "")).upper() == "CANCELLED":
+            continue
+        if str(ev.get("TRANSP", "")).upper() == "TRANSPARENT" and not ev.get("SUMMARY"):
+            continue
+        ds, de = ev.get("DTSTART").dt, ev.get("DTEND").dt if ev.get("DTEND") else None
+        all_day = not isinstance(ds, datetime)
+        if all_day:
+            s_dt = datetime(ds.year, ds.month, ds.day, tzinfo=tz)
+            e_dt = datetime(de.year, de.month, de.day, tzinfo=tz) if de else s_dt + timedelta(days=1)
+        else:
+            s_dt = ds.astimezone(tz) if ds.tzinfo else ds.replace(tzinfo=tz)
+            e_dt = (de.astimezone(tz) if de.tzinfo else de.replace(tzinfo=tz)) if de else s_dt
+        if e_dt <= now:          # already finished
+            continue
+        title = str(ev.get("SUMMARY", "(No title)")).strip() or "(No title)"
+        out.append({"start": s_dt, "end": e_dt, "all_day": all_day, "title": title,
+                    "location": str(ev.get("LOCATION", "")).strip()})
+    out.sort(key=lambda e: (e["start"].date(), not e["all_day"], e["start"]))
+    return out
+
+
+def sample_events(now):
+    t = now.replace(minute=0, second=0, microsecond=0)
+    d0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return [
+        {"start": d0, "end": d0 + timedelta(days=1), "all_day": True, "title": "Mum's birthday", "location": ""},
+        {"start": t + timedelta(hours=2), "end": t + timedelta(hours=3), "all_day": False,
+         "title": "Physics revision", "location": "Library"},
+        {"start": t + timedelta(hours=6), "end": t + timedelta(hours=7, minutes=30), "all_day": False,
+         "title": "Football with friends", "location": ""},
+        {"start": d0 + timedelta(days=1, hours=9), "end": d0 + timedelta(days=1, hours=10), "all_day": False,
+         "title": "ESAT mock paper", "location": ""},
+        {"start": d0 + timedelta(days=1, hours=16), "end": d0 + timedelta(days=1, hours=17), "all_day": False,
+         "title": "EPQ meeting", "location": ""},
+    ]
+
+
+def fit(d, s, f, maxw):
+    """Trim text with an ellipsis so it fits maxw final pixels."""
+    if text_w(d, s, f) <= maxw:
+        return s
+    while s and text_w(d, s + "…", f) > maxw:
+        s = s[:-1]
+    return s.rstrip() + "…"
+
 # ---------------------------------------------------------------- drawing
-def render(data, now):
+def render(data, now, events=None):
+    """events: None = no calendar configured; [] = calendar configured but nothing coming up."""
     img = Image.new("L", (W * S, H * S), WHITE)
     d = ImageDraw.Draw(img)
     cur, hourly, daily = data["current"], data["hourly"], data["daily"]
+    cal = events is not None
+
+    # ------------------------------------------------ layout (final pixels)
+    if cal:
+        L = dict(icon_cy=212, icon=160, temp_base=232, temp_size=120, label_y=246, feels_y=282,
+                 stats=(318, 394), hourly=598, chart_h=60, daily=778, days=5, row_h=35)
+    else:
+        L = dict(icon_cy=232, icon=190, temp_base=250, temp_size=140, label_y=266, feels_y=304,
+                 stats=(352, 434), hourly=454, chart_h=78, daily=666, days=7, row_h=40)
 
     # Header
     text(d, (M, 30), CFG["city"], font("Inter-Bold", 42))
@@ -237,16 +318,18 @@ def render(data, now):
     # Hero: icon + big temperature
     label, kind = describe(cur["weather_code"])
     night = not cur.get("is_day", 1)
-    icon(d, kind, M + 98, 232, 190, night)
+    icon(d, kind, M + 98, L["icon_cy"], L["icon"], night)
     tx = M + 220
-    text(d, (tx - 6, 250), deg(cur["temperature_2m"]), font("InterDisplay-SemiBold", 140), BLACK, "ls")
-    text(d, (tx, 266), label, font("Inter-SemiBold", 30))
+    text(d, (tx - 6, L["temp_base"]), deg(cur["temperature_2m"]),
+         font("InterDisplay-SemiBold", L["temp_size"]), BLACK, "ls")
+    text(d, (tx, L["label_y"]), label, font("Inter-SemiBold", 30 if not cal else 28))
     hi, lo = daily["temperature_2m_max"][0], daily["temperature_2m_min"][0]
-    text(d, (tx, 304), f"Feels like {deg(cur['apparent_temperature'])}   ·   H {deg(hi)}  L {deg(lo)}",
-         font("Inter-Regular", 23), DARK)
+    text(d, (tx, L["feels_y"]), f"Feels like {deg(cur['apparent_temperature'])}   ·   H {deg(hi)}  L {deg(lo)}",
+         font("Inter-Regular", 23 if not cal else 22), DARK)
 
     # Stats row
-    y0, y1 = 352, 434
+    y0, y1 = L["stats"]
+    h = y1 - y0
     stats = [
         ("HUMIDITY", f"{round(cur['relative_humidity_2m'])}%", ""),
         ("WIND", f"{round(cur['wind_speed_10m'])} km/h", compass(cur["wind_direction_10m"])),
@@ -257,19 +340,62 @@ def render(data, now):
     widths[3] = (W - 2 * M) - sum(widths[:3])
     x = M
     d.rounded_rectangle(P(M, y0, W - M, y1), radius=14 * S, outline=BLACK, width=2 * S)
+    lab_y, val_y = y0 + h * 0.17, y0 + h * 0.46
     for i, (lab, val, sub) in enumerate(stats):
         w = widths[i]
         if i:
             d.line(P(x, y0 + 14, x, y1 - 14), fill=LIGHT, width=2 * S)
-        text(d, (x + 18, y0 + 15), lab, font("Inter-SemiBold", 15), MID)
-        vf = font("Inter-SemiBold", 28)
-        text(d, (x + 18, y0 + 40), val, vf)
+        text(d, (x + 18, lab_y), lab, font("Inter-SemiBold", 15), MID)
+        vf = font("Inter-SemiBold", 28 if not cal else 26)
+        text(d, (x + 18, val_y), val, vf)
         if sub:
-            text(d, (x + 18 + text_w(d, val, vf) + 8, y0 + 49), sub, font("Inter-Medium", 17), DARK)
+            text(d, (x + 18 + text_w(d, val, vf) + 8, val_y + 9), sub, font("Inter-Medium", 17), DARK)
         x += w
 
+    # Calendar
+    if cal:
+        top = 412
+        text(d, (M, top), "Calendar", font("Inter-SemiBold", 24))
+        more = max(0, len(events) - 4)
+        note = "today & tomorrow" + (f"  ·  +{more} more" if more else "")
+        text(d, (W - M, top + 4), note, font("Inter-Regular", 16), MID, "ra")
+        d.line(P(M, top + 38, W - M, top + 38), fill=BLACK, width=2 * S)
+        rows, row_h, max_rows = [], 34, 4
+        shown = events[:max_rows]
+        if not shown:
+            text(d, (M, top + 38 + row_h * 0.9), "Nothing on today or tomorrow", font("Inter-Regular", 21), MID, "lm")
+        today = now.date()
+        tf, nf, wf, lf = (font("Inter-SemiBold", 20), font("Inter-Medium", 21),
+                          font("Inter-SemiBold", 14), font("Inter-Regular", 17))
+        for k, ev in enumerate(shown):
+            cy = top + 38 + row_h * k + row_h / 2 + 2
+            is_tomorrow = ev["start"].date() > today and not (ev["start"] <= now)
+            when = "All day" if ev["all_day"] else ev["start"].strftime("%H:%M")
+            if not ev["all_day"] and ev["start"] <= now < ev["end"]:
+                when = "Now"
+            # day tag
+            tag = "TMRW" if is_tomorrow else "TODAY"
+            tw = text_w(d, tag, wf) + 12
+            if is_tomorrow:
+                d.rounded_rectangle(P(M, cy - 10, M + tw, cy + 10), radius=4 * S, outline=DARK, width=1 * S)
+                text(d, (M + tw / 2, cy), tag, wf, DARK, "mm")
+            else:
+                d.rounded_rectangle(P(M, cy - 10, M + tw, cy + 10), radius=4 * S, fill=BLACK)
+                text(d, (M + tw / 2, cy), tag, wf, WHITE, "mm")
+            text(d, (M + 70, cy), when, tf, BLACK, "lm")
+            x0 = M + 160
+            loc = ev["location"]
+            maxw = W - M - x0
+            title = fit(d, ev["title"], nf, maxw - (0 if not loc else min(text_w(d, loc, lf) + 16, 190)))
+            text(d, (x0, cy), title, nf, BLACK, "lm")
+            if loc:
+                lx = x0 + text_w(d, title, nf) + 12
+                text(d, (lx, cy + 1), fit(d, loc, lf, W - M - lx), lf, MID, "lm")
+            if k < len(shown) - 1:
+                d.line(P(M, cy + row_h / 2 - 2, W - M, cy + row_h / 2 - 2), fill=PALE, width=1 * S)
+
     # Hourly chart (next 24 h)
-    top = 454
+    top = L["hourly"]
     text(d, (M, top), "Next 24 hours", font("Inter-SemiBold", 24))
     times = [datetime.fromisoformat(t).replace(tzinfo=now.tzinfo) for t in hourly["time"]]
     i0 = max(i for i, t in enumerate(times) if t <= now) if times[0] <= now else 0
@@ -277,7 +403,9 @@ def render(data, now):
     temps = hourly["temperature_2m"][i0:i0 + n]
     pops = hourly["precipitation_probability"][i0:i0 + n]
     hrs = times[i0:i0 + n]
-    gx0, gx1, gy0, gy1 = M + 10, W - M - 10, top + 62, top + 140
+    gx0, gx1 = M + 10, W - M - 10
+    gy0 = top + 62 if not cal else top + 54
+    gy1 = gy0 + L["chart_h"]
     tmin, tmax = min(temps), max(temps)
     span = max(tmax - tmin, 4)
     mid = (tmax + tmin) / 2
@@ -286,48 +414,43 @@ def render(data, now):
     def gx(i): return gx0 + (gx1 - gx0) * i / (n - 1)
     def gy(t): return gy1 - (gy1 - gy0) * (t - tmin) / (tmax - tmin)
 
-    # rain probability bars under the line
-    bar_base = gy1 + 30
-    for i, p in enumerate(pops):
-        if p and p >= 5:
-            h = 26 * p / 100
-            d.rectangle(P(gx(i) - 6, bar_base - h, gx(i) + 6, bar_base), fill=LIGHT)
+    bar_base = gy1 + (30 if not cal else 24)
+    bar_h = 26 if not cal else 20
     if any((p or 0) >= 5 for p in pops):
         text(d, (W - M, top + 4), "bars = chance of rain", font("Inter-Regular", 16), MID, "ra")
-    # baseline
     d.line(P(gx0, bar_base, gx1, bar_base), fill=PALE, width=1 * S)
-    # area fill under temperature curve
     pts = [P(gx(i), gy(t)) for i, t in enumerate(temps)]
     d.polygon(pts + [P(gx(n - 1), bar_base), P(gx(0), bar_base)], fill=PALE)
-    for i, p in enumerate(pops):  # redraw rain bars over the fill so they stay visible
+    for i, p in enumerate(pops):
         if p and p >= 5:
-            h = 26 * p / 100
-            d.rectangle(P(gx(i) - 6, bar_base - h, gx(i) + 6, bar_base), fill=MID)
+            hh = bar_h * p / 100
+            d.rectangle(P(gx(i) - 6, bar_base - hh, gx(i) + 6, bar_base), fill=MID)
     d.line(pts, fill=BLACK, width=4 * S, joint="curve")
-    lf, tf = font("Inter-Medium", 17), font("Inter-SemiBold", 19)
+    lf2, tf3 = font("Inter-Medium", 17), font("Inter-SemiBold", 19)
     for i in range(0, n, 3):
         x, y = gx(i), gy(temps[i])
         d.ellipse(P(x - 5, y - 5, x + 5, y + 5), fill=BLACK)
         d.ellipse(P(x - 2.5, y - 2.5, x + 2.5, y + 2.5), fill=WHITE)
-        text(d, (x, y - 12), deg(temps[i]), tf, BLACK, "ms")
-        text(d, (x, bar_base + 22), "Now" if i == 0 else hrs[i].strftime("%H:%M"), lf, DARK, "ms")
+        text(d, (x, y - 12), deg(temps[i]), tf3, BLACK, "ms")
+        text(d, (x, bar_base + 22), "Now" if i == 0 else hrs[i].strftime("%H:%M"), lf2, DARK, "ms")
 
     # Daily forecast
-    top = 666
-    text(d, (M, top), "7-day forecast", font("Inter-SemiBold", 24))
+    top = L["daily"]
+    ndays, row_h = L["days"], L["row_h"]
+    text(d, (M, top), f"{ndays}-day forecast", font("Inter-SemiBold", 24))
     d.line(P(M, top + 40, W - M, top + 40), fill=BLACK, width=2 * S)
-    row_h = 40
-    wmin, wmax = min(daily["temperature_2m_min"]), max(daily["temperature_2m_max"])
+    wmin = min(daily["temperature_2m_min"][:ndays])
+    wmax = max(daily["temperature_2m_max"][:ndays])
     bar_x0, bar_x1 = 470, W - M - 62
     df, tf2 = font("Inter-Medium", 22), font("Inter-SemiBold", 22)
-    for k in range(7):
-        y = top + 48 + k * row_h
+    for k in range(ndays):
+        y = top + 46 + k * row_h
         cy = y + row_h / 2
         day = datetime.fromisoformat(daily["time"][k])
         name = "Today" if k == 0 else day.strftime("%a")
         text(d, (M, cy), name, tf2 if k == 0 else df, BLACK, "lm")
         lab, kind = describe(daily["weather_code"][k])
-        icon(d, kind, M + 102, cy, 36)
+        icon(d, kind, M + 102, cy, 34)
         text(d, (M + 136, cy), lab, font("Inter-Regular", 20), DARK, "lm")
         pop = daily["precipitation_probability_max"][k] or 0
         if pop >= 10:
@@ -339,13 +462,12 @@ def render(data, now):
         def bx(t): return bar_x0 + (bar_x1 - bar_x0) * (t - wmin) / max(wmax - wmin, 1)
         d.rounded_rectangle(P(bar_x0, cy - 4, bar_x1, cy + 4), radius=4 * S, fill=PALE)
         d.rounded_rectangle(P(bx(lo), cy - 5, max(bx(hi), bx(lo) + 10), cy + 5), radius=5 * S, fill=DARK)
-        if k < 6:
+        if k < ndays - 1:
             d.line(P(M, y + row_h, W - M, y + row_h), fill=PALE, width=1 * S)
 
     text(d, (W / 2, H - 8), "Weather data: Open-Meteo.com", font("Inter-Regular", 14), LIGHT, "ms")
 
     small = img.resize((W, H), Image.LANCZOS)
-    # snap to the 16 grey levels the Paperwhite 2 can show
     return small.point(lambda v: int(round(v / 17)) * 17)
 
 
@@ -354,29 +476,47 @@ def main():
     tz = ZoneInfo(CFG["timezone"])
     now = datetime.now(tz)
     data = sample() if use_sample else fetch()
-    img = render(data, now)
+    events = None
+    if use_sample and "--calendar" in sys.argv:
+        events = sample_events(now)
+    elif not use_sample:
+        try:
+            events = fetch_calendar(now)
+        except Exception as e:      # never let a calendar hiccup blank the whole dashboard
+            print("calendar error:", type(e).__name__, file=sys.stderr)
+            events = []
+    img = render(data, now, events)
 
-    OUT.mkdir(exist_ok=True)
-    (OUT / "api").mkdir(exist_ok=True)
+    sub = os.environ.get("DASH_PATH", "").strip().strip("/")
+    out = OUT / sub if sub else OUT
+    (out / "api").mkdir(parents=True, exist_ok=True)
     stamp = now.strftime("%Y%m%d-%H%M")
     name = f"screen-{stamp}"
-    img.save(OUT / f"{name}.png")
-    img.save(OUT / "latest.png")
+    img.save(out / f"{name}.png")
+    img.save(out / "latest.png")
 
     base = os.environ.get("PAGES_URL", "").rstrip("/")
+    if sub:
+        base = f"{base}/{sub}"
     payload = {
         "image_url": f"{base}/{name}.png",
         "filename": name,
         "refresh_rate": CFG.get("refresh_seconds", 1800),
     }
-    (OUT / "api" / "display").write_text(json.dumps(payload))
+    (out / "api" / "display").write_text(json.dumps(payload))
     (OUT / ".nojekyll").write_text("")
-    (OUT / "index.html").write_text(
-        "<!doctype html><meta charset=utf-8><title>Kindle dashboard</title>"
+    (out / "index.html").write_text(
+        "<!doctype html><meta charset=utf-8><meta name=robots content=noindex><title>Kindle dashboard</title>"
         "<body style='margin:0;background:#888;display:grid;place-items:center;min-height:100vh'>"
         f"<img src='{name}.png' width=758 height=1024 style='box-shadow:0 4px 20px #0006'></body>"
     )
-    print(json.dumps(payload))
+    if sub:
+        # keep the site root empty so the real address can't be found from it
+        (OUT / "index.html").write_text("<!doctype html><meta name=robots content=noindex><title>Not here</title>")
+        (OUT / "robots.txt").write_text("User-agent: *\nDisallow: /\n")
+        print("published under hidden folder (path not printed)")
+    else:
+        print(json.dumps(payload))
 
 
 if __name__ == "__main__":
