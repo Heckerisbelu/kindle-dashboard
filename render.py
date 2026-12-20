@@ -471,6 +471,31 @@ def render_portrait(data, now, events=None):
     return small.point(lambda v: int(round(v / 17)) * 17)
 
 
+def temp_chart(d, hourly, now, gx0, gx1, gy0, gy1, step=6, label_size=18):
+    """Next-24 h temperature curve between gy0 (top of curve area) and gy1 (bottom); time labels below gy1."""
+    tz = now.tzinfo
+    times = [datetime.fromisoformat(t).replace(tzinfo=tz) for t in hourly["time"]]
+    i0 = max(i for i, t in enumerate(times) if t <= now) if times[0] <= now else 0
+    n = 25
+    temps = hourly["temperature_2m"][i0:i0 + n]
+    hrs = times[i0:i0 + n]
+    tmin, tmax = min(temps), max(temps)
+    span = max(tmax - tmin, 4); m_ = (tmax + tmin) / 2
+    tmin, tmax = m_ - span / 2, m_ + span / 2
+    gx = lambda i: gx0 + (gx1 - gx0) * i / (n - 1)
+    gy = lambda t: gy1 - (gy1 - gy0) * (t - tmin) / (tmax - tmin)
+    pts = [P(gx(i), gy(t)) for i, t in enumerate(temps)]
+    d.polygon(pts + [P(gx(n - 1), gy1 + 10), P(gx(0), gy1 + 10)], fill=PALE)
+    d.line(pts, fill=BLACK, width=4 * S, joint="curve")
+    for i in range(0, n, step):
+        x_, y_ = gx(i), gy(temps[i])
+        d.ellipse(P(x_ - 5, y_ - 5, x_ + 5, y_ + 5), fill=BLACK)
+        d.ellipse(P(x_ - 2.5, y_ - 2.5, x_ + 2.5, y_ + 2.5), fill=WHITE)
+        text(d, (x_, y_ - 11), deg(temps[i]), font("Inter-SemiBold", label_size), BLACK, "ms")
+        text(d, (x_, gy1 + 30), "Now" if i == 0 else hrs[i].strftime("%H:%M"),
+             font("Inter-Medium", label_size - 3), DARK, "ms")
+
+
 def render_landscape(data, now, events=None):
     """1024x758 landscape layout. events: None = no calendar; [] = calendar with nothing coming up."""
     LW, LH = 1024, 758
@@ -533,7 +558,7 @@ def render_landscape(data, now, events=None):
         row_h = 34
         shown = events[:max_rows]
         if not shown:
-            text(d, (rx0, top + 34 + row_h * 0.9), "Nothing on today or tomorrow", font("Inter-Regular", 20), MID, "lm")
+            text(d, (rx0, top + 34 + row_h / 2 + 2), "Nothing on today or tomorrow", font("Inter-Regular", 20), MID, "lm")
         tf, nf, wf, lf = (font("Inter-SemiBold", 19), font("Inter-Medium", 20),
                           font("Inter-SemiBold", 13), font("Inter-Regular", 16))
         for k, ev in enumerate(shown):
@@ -561,29 +586,16 @@ def render_landscape(data, now, events=None):
                 text(d, (lx, cy + 1), fit(d, loc, lf, rx1 - lx), lf, MID, "lm")
             if k < len(shown) - 1:
                 d.line(P(rx0, cy + row_h / 2 - 2, rx1, cy + row_h / 2 - 2), fill=PALE, width=1 * S)
+        # Few events: use the spare space for the 24 h temperature curve
+        used = max(len(shown), 1)
+        if used <= 2:
+            gtop = top + 34 + row_h * used + 10
+            d.line(P(rx0, gtop - 4, rx1, gtop - 4), fill=LIGHT, width=1 * S)
+            text(d, (rx0, gtop + 4), "Next 24 hours", font("Inter-SemiBold", 15), MID)
+            temp_chart(d, hourly, now, rx0 + 14, rx1 - 14, gtop + 40, 270, step=6, label_size=16)
     else:
-        top = 66
-        text(d, (rx0, top), "Next 24 hours", font("Inter-SemiBold", 22))
-        times = [datetime.fromisoformat(t).replace(tzinfo=tz) for t in hourly["time"]]
-        i0 = max(i for i, t in enumerate(times) if t <= now) if times[0] <= now else 0
-        n = 25
-        temps = hourly["temperature_2m"][i0:i0 + n]
-        hrs = times[i0:i0 + n]
-        gx0, gx1, gy0, gy1 = rx0 + 14, rx1 - 14, top + 74, top + 190
-        tmin, tmax = min(temps), max(temps)
-        span = max(tmax - tmin, 4); m_ = (tmax + tmin) / 2
-        tmin, tmax = m_ - span / 2, m_ + span / 2
-        gx = lambda i: gx0 + (gx1 - gx0) * i / (n - 1)
-        gy = lambda t: gy1 - (gy1 - gy0) * (t - tmin) / (tmax - tmin)
-        pts = [P(gx(i), gy(t)) for i, t in enumerate(temps)]
-        d.polygon(pts + [P(gx(n - 1), gy1 + 14), P(gx(0), gy1 + 14)], fill=PALE)
-        d.line(pts, fill=BLACK, width=4 * S, joint="curve")
-        for i in range(0, n, 6):
-            x_, y_ = gx(i), gy(temps[i])
-            d.ellipse(P(x_ - 5, y_ - 5, x_ + 5, y_ + 5), fill=BLACK)
-            d.ellipse(P(x_ - 2.5, y_ - 2.5, x_ + 2.5, y_ + 2.5), fill=WHITE)
-            text(d, (x_, y_ - 12), deg(temps[i]), font("Inter-SemiBold", 18), BLACK, "ms")
-            text(d, (x_, gy1 + 36), "Now" if i == 0 else hrs[i].strftime("%H:%M"), font("Inter-Medium", 16), DARK, "ms")
+        text(d, (rx0, 66), "Next 24 hours", font("Inter-SemiBold", 22))
+        temp_chart(d, hourly, now, rx0 + 14, rx1 - 14, 140, 256, step=6)
 
     # Hourly strip (every 3 h)
     top, bot = 326, 470
