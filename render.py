@@ -1,0 +1,383 @@
+"""Draw a Kindle Paperwhite 2 weather dashboard (758x1024, 16 greys).
+
+Usage:
+  python render.py                # fetch live data from Open-Meteo
+  python render.py --sample       # use built-in sample data (offline preview)
+
+Writes into ./public:
+  screen-<stamp>.png   the dashboard image (new name each run so the Kindle re-downloads)
+  latest.png           same image, fixed name, for previewing in a browser
+  api/display          JSON the TRMNL KOReader plugin reads (image_url, filename, refresh_rate)
+  index.html           simple preview page
+"""
+import json
+import math
+import os
+import sys
+import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = Path(__file__).resolve().parent
+CFG = json.loads((ROOT / "config.json").read_text())
+OUT = ROOT / "public"
+FONTS = ROOT / "fonts"
+
+W, H = 758, 1024          # Paperwhite 2 portrait resolution
+S = 3                     # supersampling factor for smooth edges
+M = 34                    # outer margin
+
+# 16-level-friendly greys (multiples of 17)
+BLACK, DARK, MID, LIGHT, PALE, WHITE = 0, 68, 119, 187, 221, 255
+
+_font_cache = {}
+
+
+def font(name, size):
+    key = (name, size)
+    if key not in _font_cache:
+        _font_cache[key] = ImageFont.truetype(str(FONTS / f"{name}.otf"), int(size * S))
+    return _font_cache[key]
+
+
+def P(*v):
+    """Scale final-pixel coordinates to the supersampled canvas."""
+    return tuple(int(round(x * S)) for x in v)
+
+
+# ---------------------------------------------------------------- weather codes
+def describe(code):
+    code = int(code)
+    table = {
+        0: ("Clear", "clear"), 1: ("Mainly clear", "clear"), 2: ("Partly cloudy", "partly"),
+        3: ("Overcast", "cloud"), 45: ("Fog", "fog"), 48: ("Freezing fog", "fog"),
+        51: ("Light drizzle", "drizzle"), 53: ("Drizzle", "drizzle"), 55: ("Heavy drizzle", "drizzle"),
+        56: ("Freezing drizzle", "drizzle"), 57: ("Freezing drizzle", "drizzle"),
+        61: ("Light rain", "rain"), 63: ("Rain", "rain"), 65: ("Heavy rain", "rain"),
+        66: ("Freezing rain", "rain"), 67: ("Freezing rain", "rain"),
+        71: ("Light snow", "snow"), 73: ("Snow", "snow"), 75: ("Heavy snow", "snow"), 77: ("Snow grains", "snow"),
+        80: ("Light showers", "rain"), 81: ("Showers", "rain"), 82: ("Heavy showers", "rain"),
+        85: ("Snow showers", "snow"), 86: ("Snow showers", "snow"),
+        95: ("Thunderstorm", "thunder"), 96: ("Thunderstorm", "thunder"), 99: ("Thunderstorm", "thunder"),
+    }
+    return table.get(code, ("Unknown", "cloud"))
+
+
+# ---------------------------------------------------------------- icons
+def _cloud(d, cx, cy, r, stroke):
+    """Cloud centred at (cx, cy) with overall half-width ~ 1.6r (supersampled units)."""
+    parts = [(-0.75 * r, 0.15 * r, 0.55 * r), (0.0, -0.25 * r, 0.75 * r), (0.8 * r, 0.2 * r, 0.5 * r)]
+    base = (cx - 1.3 * r, cy + 0.05 * r, cx + 1.3 * r, cy + 0.7 * r)
+    for grow, fill in ((stroke, BLACK), (0, WHITE)):
+        for dx, dy, pr in parts:
+            rr = pr + grow
+            d.ellipse((cx + dx - rr, cy + dy - rr, cx + dx + rr, cy + dy + rr), fill=fill)
+        d.rounded_rectangle((base[0] - grow, base[1] - grow, base[2] + grow, base[3] + grow),
+                            radius=0.33 * r + grow, fill=fill)
+
+
+def _sun(d, cx, cy, r, stroke, rays=True):
+    if rays:
+        for i in range(8):
+            a = i * math.pi / 4
+            x1, y1 = cx + math.cos(a) * r * 1.45, cy + math.sin(a) * r * 1.45
+            x2, y2 = cx + math.cos(a) * r * 1.95, cy + math.sin(a) * r * 1.95
+            d.line((x1, y1, x2, y2), fill=BLACK, width=int(stroke))
+            for (x, y) in ((x1, y1), (x2, y2)):
+                d.ellipse((x - stroke / 2, y - stroke / 2, x + stroke / 2, y + stroke / 2), fill=BLACK)
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=BLACK)
+    d.ellipse((cx - r + stroke, cy - r + stroke, cx + r - stroke, cy + r - stroke), fill=WHITE)
+
+
+def _moon(d, cx, cy, r, stroke):
+    """Filled crescent moon."""
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=BLACK)
+    o = r * 0.62
+    d.ellipse((cx - r + o, cy - r - o * 0.45, cx + r + o, cy + r - o * 0.45), fill=WHITE)
+
+
+def icon(d, kind, cx, cy, size, night=False):
+    """Draw a weather icon. cx, cy, size in final pixels."""
+    cx, cy, size = cx * S, cy * S, size * S
+    st = max(2 * S, size * (0.06 if size > 100 * S else 0.08))
+    if kind == "clear":
+        if night:
+            _moon(d, cx, cy, size * 0.34, st)
+        else:
+            _sun(d, cx, cy, size * (0.25 if size > 100 * S else 0.2), st)
+        return
+    if kind == "partly":
+        if night:
+            _moon(d, cx - size * 0.14, cy - size * 0.16, size * 0.24, st)
+        else:
+            _sun(d, cx - size * 0.14, cy - size * 0.14, size * 0.17, st)
+        _cloud(d, cx + size * 0.06, cy + size * 0.1, size * 0.24, st)
+        return
+    lift = 0 if kind in ("cloud",) else size * 0.12
+    _cloud(d, cx, cy - lift, size * 0.27, st)
+    by = cy - lift + size * 0.27 * 0.7 + st * 2.2
+    if kind in ("rain", "drizzle"):
+        n = 3
+        for i in range(n):
+            x = cx + (i - 1) * size * 0.2
+            if kind == "rain":
+                d.line((x, by, x - size * 0.07, by + size * 0.2), fill=BLACK, width=int(st))
+            else:
+                for k in range(2):
+                    yy = by + k * size * 0.12
+                    rr = st * 0.75
+                    d.ellipse((x - k * size * 0.04 - rr, yy - rr, x - k * size * 0.04 + rr, yy + rr), fill=BLACK)
+    elif kind == "snow":
+        for i in range(3):
+            x, y, rr = cx + (i - 1) * size * 0.22, by + size * 0.11, size * 0.085
+            for a in (0, 60, 120):
+                t = math.radians(a)
+                d.line((x - math.cos(t) * rr, y - math.sin(t) * rr, x + math.cos(t) * rr, y + math.sin(t) * rr),
+                       fill=BLACK, width=int(st * 0.6))
+    elif kind == "thunder":
+        x, y, s2 = cx, by - st * 1.5, size * 0.34
+        d.polygon([(x + s2 * 0.15, y), (x - s2 * 0.35, y + s2 * 0.6), (x, y + s2 * 0.6),
+                   (x - s2 * 0.2, y + s2 * 1.1), (x + s2 * 0.45, y + s2 * 0.4), (x + s2 * 0.05, y + s2 * 0.4),
+                   (x + s2 * 0.35, y)], fill=BLACK)
+    elif kind == "fog":
+        for i in range(2):
+            y = by + i * size * 0.11
+            d.line((cx - size * 0.3 + i * size * 0.08, y, cx + size * 0.3 - (1 - i) * size * 0.08, y),
+                   fill=BLACK, width=int(st))
+
+
+# ---------------------------------------------------------------- text helpers
+def text(d, xy, s, f, fill=BLACK, anchor="la"):
+    d.text(P(*xy), s, font=f, fill=fill, anchor=anchor)
+
+
+def text_w(d, s, f):
+    return d.textlength(s, font=f) / S
+
+
+def compass(deg):
+    dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    return dirs[int((deg % 360) / 45 + 0.5) % 8]
+
+
+def uv_label(uv):
+    if uv < 3: return "Low"
+    if uv < 6: return "Moderate"
+    if uv < 8: return "High"
+    if uv < 11: return "Very high"
+    return "Extreme"
+
+
+def deg(v):
+    return f"{round(v)}°"
+
+
+# ---------------------------------------------------------------- data
+def fetch():
+    q = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={CFG['latitude']}&longitude={CFG['longitude']}"
+        "&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,"
+        "wind_speed_10m,wind_direction_10m"
+        "&hourly=temperature_2m,precipitation_probability,weather_code,is_day"
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,"
+        "precipitation_probability_max"
+        f"&timezone={CFG['timezone']}&forecast_days=7&wind_speed_unit=kmh"
+    )
+    with urllib.request.urlopen(q, timeout=30) as r:
+        return json.load(r)
+
+
+def sample():
+    tz = ZoneInfo(CFG["timezone"])
+    now = datetime.now(tz).replace(minute=0, second=0, microsecond=0)
+    start = now.replace(hour=0)
+    hours = [start + timedelta(hours=i) for i in range(24 * 7)]
+    temps, pops, codes, isday = [], [], [], []
+    for t in hours:
+        h = t.hour + t.minute / 60
+        day = (t - start).days
+        temps.append(21 + 5 * math.sin((h - 9) / 24 * 2 * math.pi) + day * 0.3)
+        pops.append(max(0, int(60 * math.sin((h - 14) / 5 * math.pi))) if day == 0 and 14 <= h <= 19 else 0)
+        codes.append(2 if 11 <= h <= 16 else (0 if day != 2 else 61))
+        isday.append(1 if 7 <= h < 18 else 0)
+    days = [start + timedelta(days=i) for i in range(7)]
+    return {
+        "current": {"temperature_2m": 24.3, "relative_humidity_2m": 58, "apparent_temperature": 25.6,
+                    "is_day": 1, "weather_code": 2, "wind_speed_10m": 14.2, "wind_direction_10m": 315},
+        "hourly": {"time": [t.strftime("%Y-%m-%dT%H:%M") for t in hours], "temperature_2m": temps,
+                   "precipitation_probability": pops, "weather_code": codes, "is_day": isday},
+        "daily": {"time": [d.strftime("%Y-%m-%d") for d in days],
+                  "weather_code": [2, 3, 61, 1, 0, 0, 2],
+                  "temperature_2m_max": [27, 26, 23, 25, 27, 28, 28],
+                  "temperature_2m_min": [19, 19, 18, 18, 19, 20, 21],
+                  "sunrise": [d.strftime("%Y-%m-%dT07:01") for d in days],
+                  "sunset": [d.strftime("%Y-%m-%dT17:36") for d in days],
+                  "uv_index_max": [6.1, 5.2, 3.0, 6.0, 6.3, 6.4, 6.2],
+                  "precipitation_probability_max": [0, 30, 70, 10, 0, 0, 0]},
+    }
+
+
+# ---------------------------------------------------------------- drawing
+def render(data, now):
+    img = Image.new("L", (W * S, H * S), WHITE)
+    d = ImageDraw.Draw(img)
+    cur, hourly, daily = data["current"], data["hourly"], data["daily"]
+
+    # Header
+    text(d, (M, 30), CFG["city"], font("Inter-Bold", 42))
+    text(d, (M, 82), now.strftime("%A %-d %B"), font("Inter-Medium", 24), DARK)
+    text(d, (W - M, 36), now.strftime("%H:%M"), font("Inter-SemiBold", 30), BLACK, "ra")
+    text(d, (W - M, 82), "last updated", font("Inter-Regular", 20), MID, "ra")
+    d.line(P(M, 124, W - M, 124), fill=BLACK, width=2 * S)
+
+    # Hero: icon + big temperature
+    label, kind = describe(cur["weather_code"])
+    night = not cur.get("is_day", 1)
+    icon(d, kind, M + 98, 232, 190, night)
+    tx = M + 220
+    text(d, (tx - 6, 250), deg(cur["temperature_2m"]), font("InterDisplay-SemiBold", 140), BLACK, "ls")
+    text(d, (tx, 266), label, font("Inter-SemiBold", 30))
+    hi, lo = daily["temperature_2m_max"][0], daily["temperature_2m_min"][0]
+    text(d, (tx, 304), f"Feels like {deg(cur['apparent_temperature'])}   ·   H {deg(hi)}  L {deg(lo)}",
+         font("Inter-Regular", 23), DARK)
+
+    # Stats row
+    y0, y1 = 352, 434
+    stats = [
+        ("HUMIDITY", f"{round(cur['relative_humidity_2m'])}%", ""),
+        ("WIND", f"{round(cur['wind_speed_10m'])} km/h", compass(cur["wind_direction_10m"])),
+        ("UV INDEX", f"{round(daily['uv_index_max'][0])}", uv_label(daily["uv_index_max"][0])),
+        ("SUNRISE · SUNSET", f"{daily['sunrise'][0][-5:]}  {daily['sunset'][0][-5:]}", ""),
+    ]
+    widths = [150, 170, 150, 0]
+    widths[3] = (W - 2 * M) - sum(widths[:3])
+    x = M
+    d.rounded_rectangle(P(M, y0, W - M, y1), radius=14 * S, outline=BLACK, width=2 * S)
+    for i, (lab, val, sub) in enumerate(stats):
+        w = widths[i]
+        if i:
+            d.line(P(x, y0 + 14, x, y1 - 14), fill=LIGHT, width=2 * S)
+        text(d, (x + 18, y0 + 15), lab, font("Inter-SemiBold", 15), MID)
+        vf = font("Inter-SemiBold", 28)
+        text(d, (x + 18, y0 + 40), val, vf)
+        if sub:
+            text(d, (x + 18 + text_w(d, val, vf) + 8, y0 + 49), sub, font("Inter-Medium", 17), DARK)
+        x += w
+
+    # Hourly chart (next 24 h)
+    top = 454
+    text(d, (M, top), "Next 24 hours", font("Inter-SemiBold", 24))
+    times = [datetime.fromisoformat(t).replace(tzinfo=now.tzinfo) for t in hourly["time"]]
+    i0 = max(i for i, t in enumerate(times) if t <= now) if times[0] <= now else 0
+    n = 25
+    temps = hourly["temperature_2m"][i0:i0 + n]
+    pops = hourly["precipitation_probability"][i0:i0 + n]
+    hrs = times[i0:i0 + n]
+    gx0, gx1, gy0, gy1 = M + 10, W - M - 10, top + 62, top + 140
+    tmin, tmax = min(temps), max(temps)
+    span = max(tmax - tmin, 4)
+    mid = (tmax + tmin) / 2
+    tmin, tmax = mid - span / 2, mid + span / 2
+
+    def gx(i): return gx0 + (gx1 - gx0) * i / (n - 1)
+    def gy(t): return gy1 - (gy1 - gy0) * (t - tmin) / (tmax - tmin)
+
+    # rain probability bars under the line
+    bar_base = gy1 + 30
+    for i, p in enumerate(pops):
+        if p and p >= 5:
+            h = 26 * p / 100
+            d.rectangle(P(gx(i) - 6, bar_base - h, gx(i) + 6, bar_base), fill=LIGHT)
+    if any((p or 0) >= 5 for p in pops):
+        text(d, (W - M, top + 4), "bars = chance of rain", font("Inter-Regular", 16), MID, "ra")
+    # baseline
+    d.line(P(gx0, bar_base, gx1, bar_base), fill=PALE, width=1 * S)
+    # area fill under temperature curve
+    pts = [P(gx(i), gy(t)) for i, t in enumerate(temps)]
+    d.polygon(pts + [P(gx(n - 1), bar_base), P(gx(0), bar_base)], fill=PALE)
+    for i, p in enumerate(pops):  # redraw rain bars over the fill so they stay visible
+        if p and p >= 5:
+            h = 26 * p / 100
+            d.rectangle(P(gx(i) - 6, bar_base - h, gx(i) + 6, bar_base), fill=MID)
+    d.line(pts, fill=BLACK, width=4 * S, joint="curve")
+    lf, tf = font("Inter-Medium", 17), font("Inter-SemiBold", 19)
+    for i in range(0, n, 3):
+        x, y = gx(i), gy(temps[i])
+        d.ellipse(P(x - 5, y - 5, x + 5, y + 5), fill=BLACK)
+        d.ellipse(P(x - 2.5, y - 2.5, x + 2.5, y + 2.5), fill=WHITE)
+        text(d, (x, y - 12), deg(temps[i]), tf, BLACK, "ms")
+        text(d, (x, bar_base + 22), "Now" if i == 0 else hrs[i].strftime("%H:%M"), lf, DARK, "ms")
+
+    # Daily forecast
+    top = 666
+    text(d, (M, top), "7-day forecast", font("Inter-SemiBold", 24))
+    d.line(P(M, top + 40, W - M, top + 40), fill=BLACK, width=2 * S)
+    row_h = 40
+    wmin, wmax = min(daily["temperature_2m_min"]), max(daily["temperature_2m_max"])
+    bar_x0, bar_x1 = 470, W - M - 62
+    df, tf2 = font("Inter-Medium", 22), font("Inter-SemiBold", 22)
+    for k in range(7):
+        y = top + 48 + k * row_h
+        cy = y + row_h / 2
+        day = datetime.fromisoformat(daily["time"][k])
+        name = "Today" if k == 0 else day.strftime("%a")
+        text(d, (M, cy), name, tf2 if k == 0 else df, BLACK, "lm")
+        lab, kind = describe(daily["weather_code"][k])
+        icon(d, kind, M + 102, cy, 36)
+        text(d, (M + 136, cy), lab, font("Inter-Regular", 20), DARK, "lm")
+        pop = daily["precipitation_probability_max"][k] or 0
+        if pop >= 10:
+            text(d, (bar_x0 - 70, cy), f"{round(pop)}%", font("Inter-Medium", 18), MID, "rm")
+        lo, hi = daily["temperature_2m_min"][k], daily["temperature_2m_max"][k]
+        text(d, (bar_x0 - 10, cy), deg(lo), df, MID, "rm")
+        text(d, (bar_x1 + 10, cy), deg(hi), tf2, BLACK, "lm")
+
+        def bx(t): return bar_x0 + (bar_x1 - bar_x0) * (t - wmin) / max(wmax - wmin, 1)
+        d.rounded_rectangle(P(bar_x0, cy - 4, bar_x1, cy + 4), radius=4 * S, fill=PALE)
+        d.rounded_rectangle(P(bx(lo), cy - 5, max(bx(hi), bx(lo) + 10), cy + 5), radius=5 * S, fill=DARK)
+        if k < 6:
+            d.line(P(M, y + row_h, W - M, y + row_h), fill=PALE, width=1 * S)
+
+    text(d, (W / 2, H - 8), "Weather data: Open-Meteo.com", font("Inter-Regular", 14), LIGHT, "ms")
+
+    small = img.resize((W, H), Image.LANCZOS)
+    # snap to the 16 grey levels the Paperwhite 2 can show
+    return small.point(lambda v: int(round(v / 17)) * 17)
+
+
+def main():
+    use_sample = "--sample" in sys.argv
+    tz = ZoneInfo(CFG["timezone"])
+    now = datetime.now(tz)
+    data = sample() if use_sample else fetch()
+    img = render(data, now)
+
+    OUT.mkdir(exist_ok=True)
+    (OUT / "api").mkdir(exist_ok=True)
+    stamp = now.strftime("%Y%m%d-%H%M")
+    name = f"screen-{stamp}"
+    img.save(OUT / f"{name}.png")
+    img.save(OUT / "latest.png")
+
+    base = os.environ.get("PAGES_URL", "").rstrip("/")
+    payload = {
+        "image_url": f"{base}/{name}.png",
+        "filename": name,
+        "refresh_rate": CFG.get("refresh_seconds", 1800),
+    }
+    (OUT / "api" / "display").write_text(json.dumps(payload))
+    (OUT / ".nojekyll").write_text("")
+    (OUT / "index.html").write_text(
+        "<!doctype html><meta charset=utf-8><title>Kindle dashboard</title>"
+        "<body style='margin:0;background:#888;display:grid;place-items:center;min-height:100vh'>"
+        f"<img src='{name}.png' width=758 height=1024 style='box-shadow:0 4px 20px #0006'></body>"
+    )
+    print(json.dumps(payload))
+
+
+if __name__ == "__main__":
+    main()
