@@ -586,13 +586,6 @@ def render_landscape(data, now, events=None):
                 text(d, (lx, cy + 1), fit(d, loc, lf, rx1 - lx), lf, MID, "lm")
             if k < len(shown) - 1:
                 d.line(P(rx0, cy + row_h / 2 - 2, rx1, cy + row_h / 2 - 2), fill=PALE, width=1 * S)
-        # Few events: use the spare space for the 24 h temperature curve
-        used = max(len(shown), 1)
-        if used <= 2:
-            gtop = top + 34 + row_h * used + 10
-            d.line(P(rx0, gtop - 4, rx1, gtop - 4), fill=LIGHT, width=1 * S)
-            text(d, (rx0, gtop + 4), "Next 24 hours", font("Inter-SemiBold", 15), MID)
-            temp_chart(d, hourly, now, rx0 + 14, rx1 - 14, gtop + 40, 270, step=6, label_size=16)
     else:
         text(d, (rx0, 66), "Next 24 hours", font("Inter-SemiBold", 22))
         temp_chart(d, hourly, now, rx0 + 14, rx1 - 14, 140, 256, step=6)
